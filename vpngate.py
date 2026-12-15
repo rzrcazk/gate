@@ -381,6 +381,7 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    clean_residential_only: bool = False
 
     @classmethod
     def load(cls) -> "Config":
@@ -429,6 +430,7 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            clean_residential_only=_env_bool("CLEAN_RESIDENTIAL_ONLY", False),
         )
 
 
@@ -770,6 +772,24 @@ def _is_retryable_failure(result: dict[str, Any]) -> bool:
     return not any(marker in err for marker in NON_RETRYABLE_ERROR_MARKERS)
 
 
+def is_clean_residential(exit_info: dict[str, Any]) -> bool:
+    privacy = exit_info.get("privacy") or {}
+    asn = exit_info.get("asn") or {}
+    company = exit_info.get("company") or {}
+    return bool(
+        exit_info.get("ip")
+        and asn.get("type") == "isp"
+        and company.get("type") == "isp"
+        and all(
+            privacy.get(flag) is False
+            for flag in (
+                "is_hosting", "is_proxy", "is_vpn", "is_tor",
+                "is_icloud_relay", "is_bogon", "is_abuser",
+            )
+        )
+    )
+
+
 def _check_once(
     node: Node,
     session: requests.Session,
@@ -828,6 +848,11 @@ def _check_once(
                 "is_datacenter": exit_info.get("is_datacenter"),
             }
             result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
+            if is_clean_residential(exit_info):
+                result["clean_residential"] = True
+                result["exit"]["asn_type"] = asn.get("type")
+                result["exit"]["company_type"] = exit_info["company"]["type"]
+                result["exit"]["privacy"] = exit_info["privacy"]
         elif success:
             result["residential"] = "unknown"
         return result
@@ -1343,6 +1368,8 @@ def main() -> None:
     # 外部抓取用带重试会话；Worker 检测关闭底层自动重试，严格控制免费额度消耗
     api_session = make_session(pool_size=8, retries=2)
     worker_session = make_session(pool_size=cfg.concurrency, retries=0)
+    if token := os.environ.get("CHECK_TOKEN"):
+        worker_session.headers["Authorization"] = f"Bearer {token}"
 
     log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
     log(
@@ -1407,6 +1434,15 @@ def main() -> None:
 
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
+
+    if cfg.clean_residential_only:
+        clean_count = sum(bool(node.get("clean_residential")) for node in success)
+        log("RESULT", f"连通 {len(success)} 个出口，其中 {clean_count} 个通过家宽及风险筛选")
+        results = [
+            {**node, "residential": "residential"} if node.get("clean_residential")
+            else {**node, "success": False}
+            for node in results
+        ]
 
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(

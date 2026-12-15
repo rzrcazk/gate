@@ -33,6 +33,28 @@ def make_config(**overrides):
     return vpngate.Config(**values)
 
 
+@pytest.mark.parametrize(
+    "fail_flag,value",
+    [("is_hosting", True), ("is_vpn", True), ("is_proxy", True),
+     ("is_abuser", True), ("is_tor", None), ("is_bogon", 0)],
+)
+def test_clean_residential_requires_explicit_negative_risk_flags(fail_flag, value):
+    profile = {
+        "ip": "192.0.2.1",
+        "asn": {"type": "isp"},
+        "company": {"type": "isp"},
+        "privacy": dict.fromkeys(
+            ("is_hosting", "is_proxy", "is_vpn", "is_tor",
+             "is_icloud_relay", "is_bogon", "is_abuser"),
+            False,
+        ),
+    }
+    assert vpngate.is_clean_residential(profile)
+    assert not vpngate.is_clean_residential({**profile, "company": {}})
+    profile["privacy"][fail_flag] = value
+    assert not vpngate.is_clean_residential(profile)
+
+
 # ---------------------------------------------------------------------------
 # 配置归一化
 # ---------------------------------------------------------------------------

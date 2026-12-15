@@ -2,7 +2,7 @@
 
 自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，并用 Cloudflare Worker 实测出口 IP，最后把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
 
-> 这是一个模板仓库：**你只需要 Fork、添加一个 Secret、手动跑一次**，不需要改代码。
+> 此分支的工作流只发布通过家宽及风险筛选的出口。IPLocate 需将 ASN 和网段所属公司均归类为 ISP，并明确返回托管、代理、VPN、Tor、iCloud 中继、保留地址和滥用标记均为否。检测成功但无出口符合条件时，发布空清单。
 
 ---
 
@@ -38,6 +38,7 @@ GitHub Actions (手动或 cron)
 2. 打开 `Settings → Secrets and variables → Actions`，新增 Secret：
    - Name：`DOMAIN`
    - Secret：你的检测 Worker 主机名，**只填 host**，例如 `abc.workers.dev` 或 `check.example.com`
+   - 另添加 `CHECK_TOKEN`，使用[检测 Worker](https://github.com/rzrcazk/cm-Workers-CheckSocks5/blob/main/gate-worker.js)配置的同一密钥。
    - 不需要写 `https://`、不需要写 `/check`，工作流会自动拼成 `https://<DOMAIN>/check?sstp=vpn:vpn@`
 3. 打开 `Settings → Pages`，把 **Source** 选成 **GitHub Actions**（工作流通常也会自动开启，失败时按此手动配置）。
 4. 打开 `Actions → VPN Gate Node Check → Run workflow`，跑完即可访问：
