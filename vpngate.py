@@ -1175,7 +1175,16 @@ def build_outputs(
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
         group["nodes"].sort(
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0)
+            key=lambda n: (
+                n.get("residential") != "residential",
+                n.get("latency_ms") is None,
+                n.get("latency_ms") or 0,
+                n.get("ping") is None,
+                n.get("ping") or 0,
+                -(n.get("score") or 0),
+                n["host"],
+                n["port"],
+            )
         )
 
     stats = {
@@ -1438,11 +1447,16 @@ def main() -> None:
     if cfg.clean_residential_only:
         clean_count = sum(bool(node.get("clean_residential")) for node in success)
         log("RESULT", f"连通 {len(success)} 个出口，其中 {clean_count} 个通过家宽及风险筛选")
-        results = [
-            {**node, "residential": "residential"} if node.get("clean_residential")
-            else {**node, "success": False}
-            for node in results
-        ]
+        for node in results:
+            if not node.get("clean_residential"):
+                node["success"] = False
+                continue
+            exit_info = node["exit"]
+            node.update(
+                residential="residential",
+                country=exit_info.get("country") or "",
+                country_code=exit_info.get("country_code") or "",
+            )
 
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
