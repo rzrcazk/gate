@@ -382,6 +382,7 @@ class Config:
     probe_edges: bool = True
     merge_mirror: bool = True
     clean_residential_only: bool = False
+    exit_country_allowlist: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls) -> "Config":
@@ -431,6 +432,11 @@ class Config:
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
             clean_residential_only=_env_bool("CLEAN_RESIDENTIAL_ONLY", False),
+            exit_country_allowlist=frozenset(
+                code.strip().upper()
+                for code in os.environ.get("EXIT_COUNTRY_ALLOWLIST", "").split(",")
+                if code.strip()
+            ),
         )
 
 
@@ -1444,19 +1450,24 @@ def main() -> None:
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
 
-    if cfg.clean_residential_only:
-        clean_count = sum(bool(node.get("clean_residential")) for node in success)
-        log("RESULT", f"连通 {len(success)} 个出口，其中 {clean_count} 个通过家宽及风险筛选")
-        for node in results:
-            if not node.get("clean_residential"):
+    if cfg.clean_residential_only or cfg.exit_country_allowlist:
+        for node in success:
+            exit_info = node.get("exit") or {}
+            country_code = (exit_info.get("country_code") or "").strip().upper()
+            if (
+                (cfg.clean_residential_only and not node.get("clean_residential"))
+                or (cfg.exit_country_allowlist and country_code not in cfg.exit_country_allowlist)
+            ):
                 node["success"] = False
                 continue
-            exit_info = node["exit"]
+            if cfg.clean_residential_only:
+                node["residential"] = "residential"
             node.update(
-                residential="residential",
                 country=exit_info.get("country") or "",
-                country_code=exit_info.get("country_code") or "",
+                country_code=country_code,
             )
+        eligible_count = sum(node["success"] for node in success)
+        log("RESULT", f"连通 {len(success)} 个出口，其中 {eligible_count} 个符合发布条件")
 
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(

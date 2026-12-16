@@ -111,7 +111,8 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "EDGE_PER_NODE"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "EDGE_PER_NODE",
+                "CLEAN_RESIDENTIAL_ONLY", "EXIT_COUNTRY_ALLOWLIST"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -138,6 +139,41 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
 
     html = (tmp_path / "public" / "index.html").read_text(encoding="utf-8")
     assert "VPN Gate SSTP" in html
+
+
+@pytest.mark.parametrize(
+    "measured_country,is_vpn,expected",
+    [("JP", False, "JP"), ("sg", False, "SG"), ("US", False, "US"),
+     ("KR", False, None), (None, False, None), ("JP", True, None)],
+)
+def test_main_filters_by_measured_exit_country(server, monkeypatch, tmp_path, measured_country, is_vpn, expected):
+    profile = {
+        **CHECK_OK["exit"],
+        "country_code": measured_country,
+        "asn": {"type": "isp"},
+        "company": {"type": "isp"},
+        "privacy": {
+            "is_hosting": False,
+            "is_proxy": False,
+            "is_vpn": is_vpn,
+            "is_tor": False,
+            "is_icloud_relay": False,
+            "is_bogon": False,
+            "is_abuser": False,
+        },
+    }
+    base = server(make_csv(), {**CHECK_OK, "exit": profile})
+    public_dir = tmp_path / "public"
+    prepare_env(
+        monkeypatch, base, public_dir,
+        CLEAN_RESIDENTIAL_ONLY="1", EXIT_COUNTRY_ALLOWLIST="JP, SG, US",
+    )
+
+    vpngate.main()
+
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert set(data["countries"]) == ({expected} if expected else set())
+    assert bool((public_dir / "nodes.txt").read_text(encoding="utf-8").strip()) == bool(expected)
 
 
 def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path):

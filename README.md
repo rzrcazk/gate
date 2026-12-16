@@ -2,7 +2,7 @@
 
 自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，并用 Cloudflare Worker 实测出口 IP，最后把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
 
-> 此分支的工作流只发布通过家宽及风险筛选的出口。IPLocate 需将 ASN 和网段所属公司均归类为 ISP，并明确返回托管、代理、VPN、Tor、iCloud 中继、保留地址和滥用标记均为否。检测成功但无出口符合条件时，发布空清单。
+> 此分支的工作流只发布日本、新加坡、美国的家宽出口，国家按实测出口 IP 判定。IPLocate 需将 ASN 和网段所属公司均归类为 ISP，并明确返回托管、代理、VPN、Tor、iCloud 中继、保留地址和滥用标记均为否。检测成功但无出口符合条件时，发布空清单。
 
 ---
 
@@ -66,6 +66,7 @@ GitHub 每小时的第 41 分钟启动一次时间检查，只有命中刷新时
 | :--- | :--- | :--- |
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
+| `EXIT_COUNTRY_ALLOWLIST` | 工作流设为 `JP,SG,US` | 只发布实测出口国家在名单中的节点。直接运行脚本时，变量留空表示不限制国家 |
 | `CHECK_CONCURRENCY` | `24` | 并发检测数，建议 16–32 |
 | `CHECK_TIMEOUT` | `30` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测失败后的重试次数，`0` 表示不重试 |
