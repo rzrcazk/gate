@@ -1,11 +1,8 @@
 name: VPN Gate Node Check
 
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
-# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
-
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '41 * * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -31,7 +28,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  schedule:
+    name: Check refresh schedule
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      refresh: ${{ steps.window.outputs.refresh }}
+    steps:
+      - name: Check the 2-, 3-, and 4-hour cycle
+        id: window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "refresh=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          python3 - "$created_at" >> "$GITHUB_OUTPUT" <<'PY'
+          from datetime import datetime, timedelta
+          import sys
+
+          # Use the run creation time so runner queue delays do not shift the cycle.
+          cycle_start = datetime.fromisoformat("2026-12-16T00:41:00+00:00")
+          created_at = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+          elapsed_hours = (created_at - cycle_start) // timedelta(hours=1)
+          refresh = elapsed_hours >= 0 and elapsed_hours % 9 in (0, 2, 5)
+          print(f"refresh={str(refresh).lower()}")
+          PY
+
   check:
+    needs: schedule
+    if: needs.schedule.outputs.refresh == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
