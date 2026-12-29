@@ -1191,6 +1191,21 @@ def failure_reason_category(result: dict[str, Any]) -> str:
         return "node_timeout"
     if _has_any(error, ("ssl", "tls", "certificate", "handshake", "证书", "握手")):
         return "node_handshake_error"
+    if _has_any(error, ("auth", "credential", "password", "unauthorized", "认证")):
+        return "node_auth_error"
+    if _has_any(error, ("resolve", "nxdomain", "enotfound", "no such host", "dns")):
+        return "node_dns_error"
+    if _has_any(
+        error,
+        (
+            "target returned no data",
+            "target response",
+            "target /api/lookup",
+            "lookup request failed",
+            "lookup did not",
+        ),
+    ):
+        return "node_exit_lookup_error"
     if _has_any(
         error,
         (
@@ -1210,8 +1225,8 @@ def failure_reason_category(result: dict[str, Any]) -> str:
         ),
     ):
         return "node_connection_error"
-    if _has_any(error, ("auth", "credential", "password", "unauthorized", "认证")):
-        return "node_auth_error"
+    if _has_any(error, ("invalid sstp", "packet", "ipv4 address", "readable stream")):
+        return "node_protocol_error"
     return "node_other"
 
 
