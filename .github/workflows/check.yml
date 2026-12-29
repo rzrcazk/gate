@@ -32,15 +32,14 @@ jobs:
     name: Check refresh schedule
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      actions: read
+    permissions: {}
     outputs:
       refresh: ${{ steps.window.outputs.refresh }}
     steps:
-      - name: Check the 2-, 3-, and 4-hour cycle
+      - name: Check for an unpublished refresh
         id: window
         env:
-          GH_TOKEN: ${{ github.token }}
+          FEED_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data.json
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -48,18 +47,32 @@ jobs:
             exit 0
           fi
 
-          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          python3 - "$created_at" >> "$GITHUB_OUTPUT" <<'PY'
-          from datetime import datetime, timedelta
-          import sys
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from datetime import datetime, timedelta, timezone
+          from urllib.request import urlopen
 
-          # Use the run creation time so runner queue delays do not shift the cycle.
-          cycle_start = datetime.fromisoformat("2026-12-16T00:41:00+00:00")
-          created_at = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
-          elapsed_hours = (created_at - cycle_start) // timedelta(hours=1)
-          refresh = elapsed_hours >= 0 and elapsed_hours % 9 in (0, 2, 5)
-          print(f"refresh={str(refresh).lower()}")
-          PY
+          now = datetime.now(timezone.utc)
+          anchor = datetime(2026, 12, 16, 0, 41, tzinfo=timezone.utc)
+          cycle = timedelta(hours=9)
+          start = now - (now - anchor) % cycle
+          offset = max(hours for hours in (0, 2, 5) if timedelta(hours=hours) <= now - start)
+          due = start + timedelta(hours=offset)
+
+          # A successful schedule check alone does not mean Pages was updated.
+          try:
+              with urlopen(f"{os.environ['FEED_URL']}?run={os.environ['GITHUB_RUN_ID']}", timeout=15) as response:
+                  stamp = json.load(response)["generated_at"]
+              published = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+              refresh = not (due <= published <= now)
+              print(f"Published: {published}, latest scheduled refresh: {due}, refresh: {refresh}")
+          except (OSError, ValueError, KeyError, TypeError) as exc:
+              print(f"::warning::Cannot verify feed freshness ({type(exc).__name__}), refreshing")
+              refresh = True
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"refresh={str(refresh).lower()}", file=output)
+          PYTHON
 
   check:
     needs: schedule
