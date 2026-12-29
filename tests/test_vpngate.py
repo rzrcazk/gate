@@ -468,6 +468,8 @@ def test_write_outputs_refuses_empty_subscription_without_overwriting(tmp_path):
         ({"attempts": 2, "error": "sstp handshake timeout"}, "node_timeout"),
         ({"attempts": 1, "error": "TLS handshake failed"}, "node_handshake_error"),
         ({"attempts": 1, "error": "connection reset by peer"}, "node_connection_error"),
+        ({"attempts": 1, "error": "Network connection lost."}, "node_connection_error"),
+        ({"attempts": 1, "error": "The operation was aborted"}, "node_connection_error"),
         ({"attempts": 1, "error": "authentication failed"}, "node_auth_error"),
         ({"attempts": 1, "error": "something odd"}, "node_other"),
         ({"attempts": 1, "error": "HTTP 502", "worker_error": True}, "worker_http_5xx"),

@@ -1193,7 +1193,21 @@ def failure_reason_category(result: dict[str, Any]) -> str:
         return "node_handshake_error"
     if _has_any(
         error,
-        ("refused", "reset", "closed", "eof", "unreachable", "no route", "broken pipe", "拒绝", "断开"),
+        (
+            "refused",
+            "reset",
+            "closed",
+            "lost",
+            "aborted",
+            "cancelled",
+            "canceled",
+            "eof",
+            "unreachable",
+            "no route",
+            "broken pipe",
+            "拒绝",
+            "断开",
+        ),
     ):
         return "node_connection_error"
     if _has_any(error, ("auth", "credential", "password", "unauthorized", "认证")):
