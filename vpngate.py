@@ -26,6 +26,7 @@ import ssl
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -907,11 +908,13 @@ def check_one(
         result["attempts"] = attempts
         return result
 
+    retry_reasons: list[str] = []
     for _ in range(max(0, retries)):
         if result.get("success") or not _is_retryable_failure(result):
             break
         if stop_event is not None and stop_event.is_set():
             break
+        retry_reasons.append(failure_reason_category({**result, "attempts": attempts}))
         if retry_delay > 0:
             time.sleep(retry_delay)
         attempts += 1
@@ -921,6 +924,7 @@ def check_one(
             break
 
     result["attempts"] = attempts
+    result["retry_reasons"] = retry_reasons
     return result
 
 
@@ -1153,6 +1157,50 @@ def sanitize_remark(text: str) -> str:
     return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
 
 
+def _has_any(text: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in text for marker in markers)
+
+
+def failure_reason_category(result: dict[str, Any]) -> str:
+    """Map one failed result to a stable aggregate category without exposing raw errors."""
+    explicit = result.get("failure_reason")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    attempts = int(result.get("attempts") or 0)
+    error = str(result.get("error") or "").lower()
+    if result.get("rate_limited"):
+        return "rate_limited_skipped" if attempts == 0 else "worker_rate_limited"
+    if attempts == 0:
+        if _has_any(error, ("timeout", "timed out", "超时")):
+            return "overall_timeout"
+        return "skipped"
+    if result.get("worker_error"):
+        match = re.match(r"^http (\d{3})\b", error)
+        if match:
+            status = int(match.group(1))
+            if status in (401, 403):
+                return "worker_auth_error"
+            if 500 <= status <= 599:
+                return "worker_http_5xx"
+            if 400 <= status <= 499:
+                return "worker_http_4xx"
+        if _has_any(error, ("timeout", "timed out", "超时")):
+            return "worker_timeout"
+        return "worker_network_error"
+    if _has_any(error, ("timeout", "timed out", "超时")):
+        return "node_timeout"
+    if _has_any(error, ("ssl", "tls", "certificate", "handshake", "证书", "握手")):
+        return "node_handshake_error"
+    if _has_any(
+        error,
+        ("refused", "reset", "closed", "eof", "unreachable", "no route", "broken pipe", "拒绝", "断开"),
+    ):
+        return "node_connection_error"
+    if _has_any(error, ("auth", "credential", "password", "unauthorized", "认证")):
+        return "node_auth_error"
+    return "node_other"
+
+
 def build_outputs(
     results: list[dict[str, Any]],
     raw_count: int,
@@ -1204,7 +1252,21 @@ def build_outputs(
         "failed": len(results) - len(available),
         "worker_errors": sum(1 for r in results if r.get("worker_error")),
         "worker_requests": worker_requests,
+        "retry_requests": sum(max(0, int(r.get("attempts") or 0) - 1) for r in results),
         "timed_out": timed_out,
+        "failure_reasons": dict(
+            sorted(Counter(failure_reason_category(r) for r in results if not r.get("success")).items())
+        ),
+        "retry_reasons": dict(
+            sorted(
+                Counter(
+                    str(reason)
+                    for result in results
+                    if isinstance(result.get("retry_reasons"), list)
+                    for reason in result["retry_reasons"]
+                ).items()
+            )
+        ),
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
@@ -1349,7 +1411,17 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         return
     stats = data["stats"]
     worker_reqs = stats.get("worker_requests", 0)
+    retry_reqs = stats.get("retry_requests", 0)
     quota_pct = (worker_reqs / CF_FREE_DAILY_REQUESTS) * 100
+    reasons = ", ".join(
+        f"{reason}:{count}" for reason, count in sorted(stats.get("failure_reasons", {}).items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    retry_reasons = ", ".join(
+        f"{reason}:{count}"
+        for reason, count in sorted(
+            stats.get("retry_reasons", {}).items(), key=lambda kv: (-kv[1], kv[0])
+        )
+    )
     rows = [
         "| 指标 | 数值 |\n| :--- | ---: |\n",
         f"| 原始节点 | {stats['raw_nodes']} |\n",
@@ -1358,6 +1430,9 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 可用出口 | {stats['success']} |\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| Worker 请求消耗 | {worker_reqs}（占免费日额 {quota_pct:.2f}%）|\n",
+        f"| 重试额外请求 | {retry_reqs} |\n",
+        f"| 重试原因 | {retry_reasons or '无'} |\n",
+        f"| 失败原因（最终结果） | {reasons or '无'} |\n",
         f"| 国家/地区 | {stats['countries']} |\n",
         f"| 住宅 / 机房 / 未知 | {stats['residential_est']} / {stats['datacenter_est']} / {stats['unknown_est']} |\n",
         f"| 活跃优选入口 | {stats.get('edge_alive', 0)} / {stats.get('edge_total', 0)} |\n",
@@ -1392,12 +1467,13 @@ def main() -> None:
     except ConfigError as exc:
         die("配置", str(exc))
 
+    history_now = int(time.time())
     history = None
     if previous := os.getenv("PREVIOUS_FEED"):
         try:
             with open(previous, encoding="utf-8") as handle:
                 previous_feed = json.load(handle)
-            history = gate_history.restore(previous_feed, now=int(time.time()))
+            history = gate_history.restore(previous_feed, now=history_now)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             die("历史", f"无法读取上次发布数据，拒绝重新编号：{type(exc).__name__}: {exc}")
 
@@ -1424,19 +1500,28 @@ def main() -> None:
     if sstp_count == 0:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    deduped_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    total_unique = len(deduped_nodes)
     if history is not None:
-        unique_nodes = gate_history.prioritize_known(unique_nodes, history, cfg.max_check_nodes)
-    total_unique = len(unique_nodes)
-    if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
+        unique_nodes = gate_history.prioritize_known(
+            deduped_nodes, history, cfg.max_check_nodes, now=history_now
+        )
+    else:
+        unique_nodes = deduped_nodes
+    cooling_skipped = total_unique - len(unique_nodes)
+    cooling_note = f"，探测冷却跳过 {cooling_skipped}" if cooling_skipped else ""
+    if cfg.max_check_nodes > 0 and len(unique_nodes) > cfg.max_check_nodes:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
         log(
             "VPN GATE",
             f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique} "
-            f"(按额度上限截取前 {len(unique_nodes)} 个优质候选)",
+            f"{cooling_note}（按额度上限截取前 {len(unique_nodes)} 个优质候选）",
         )
     else:
-        log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
+        log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}{cooling_note}")
+
+    if not unique_nodes:
+        die("RESULT", "没有可检测候选（可能全部处于探测冷却），本次不发布（保留上一次产物）")
 
     log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
@@ -1448,12 +1533,14 @@ def main() -> None:
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
     worker_requests = sum(int(r.get("attempts") or 0) for r in results)
+    retry_requests = sum(max(0, int(r.get("attempts") or 0) - 1) for r in results)
     quota_pct = (worker_requests / CF_FREE_DAILY_REQUESTS) * 100
 
     log(
         "CLOUDFLARE WORKER",
         f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, "
-        f"实际消耗 Worker 请求 {worker_requests} 次（占免费日额 {quota_pct:.2f}%）, 用时 {elapsed:.1f}s",
+        f"实际消耗 Worker 请求 {worker_requests} 次（含重试 {retry_requests} 次，占免费日额 {quota_pct:.2f}%）, "
+        f"用时 {elapsed:.1f}s",
     )
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
@@ -1485,6 +1572,7 @@ def main() -> None:
                 or (cfg.exit_country_allowlist and country_code not in cfg.exit_country_allowlist)
             ):
                 node["success"] = False
+                node["failure_reason"] = "eligibility"
                 continue
             if cfg.clean_residential_only:
                 node["residential"] = "residential"

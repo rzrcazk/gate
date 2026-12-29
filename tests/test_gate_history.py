@@ -45,6 +45,10 @@ def record(state, host, port=443):
     return state["records"].get(gate_history.identity(host, port))
 
 
+def discovery(state, host, port=443):
+    return state["discovery"].get(gate_history.identity(host, port))
+
+
 def test_stable_ids_survive_latency_reorder_and_new_nodes():
     state = gate_history.new_state()
     first = [result("b.opengw.net", latency=50), result("a.opengw.net", latency=20)]
@@ -154,14 +158,60 @@ def test_worker_failures_do_not_pollute_node_history():
         result("a.opengw.net", success=False, worker_error=True),
         result("a.opengw.net", success=False, worker_error=True, rate_limited=True),
         result("a.opengw.net", success=False, attempts=0),
-        result("unknown.opengw.net", success=False),
+        result("unknown-http.opengw.net", success=False, worker_error=True),
+        result("unknown-429.opengw.net", success=False, rate_limited=True),
+        result("unknown-timeout.opengw.net", success=False, attempts=0),
     ]
     gate_history.observe(state, ignored_failures, T0 + 7200)
     assert record(state, "a.opengw.net") == original
-    assert record(state, "unknown.opengw.net") is None
+    assert state["discovery"] == {}
 
     gate_history.observe(state, [result("a.opengw.net", success=False)], T0 + 14400)
     assert record(state, "a.opengw.net")["samples"][-1] == [T0 + 14400, 0]
+
+
+def test_discovery_failure_backoff_skips_probes_then_clears_on_success():
+    state = gate_history.new_state()
+    failed = result("new.opengw.net", success=False, error="sstp handshake timeout")
+    gate_history.observe(state, [failed], T0)
+
+    entry = discovery(state, "new.opengw.net")
+    assert entry["attempts"] == 1
+    assert entry["retry_after"] == T0 + 4 * 3600
+    assert record(state, "new.opengw.net") is None
+
+    nodes = [
+        Node("new.opengw.net", 443, "203.0.113.10", "Japan", "JP"),
+        Node("other.opengw.net", 443, "203.0.113.11", "Japan", "JP"),
+    ]
+    cooling = gate_history.prioritize_known(nodes, state, 10, now=T0 + 4 * 3600 - 1)
+    assert [node.host for node in cooling] == ["other.opengw.net"]
+
+    retry_at = T0 + 4 * 3600
+    retry_nodes = gate_history.prioritize_known(nodes, state, 10, now=retry_at)
+    assert {node.host for node in retry_nodes} == {"new.opengw.net", "other.opengw.net"}
+
+    gate_history.observe(state, [result("new.opengw.net", success=False)], retry_at)
+    entry = discovery(state, "new.opengw.net")
+    assert entry["attempts"] == 2
+    assert entry["retry_after"] == retry_at + 12 * 3600
+
+    gate_history.observe(state, [result("new.opengw.net")], retry_at + 12 * 3600)
+    assert record(state, "new.opengw.net")["number"] == 1
+    assert discovery(state, "new.opengw.net") is None
+
+
+def test_discovery_cooldown_expires_after_seven_days():
+    state = gate_history.new_state()
+    gate_history.observe(state, [result("new.opengw.net", success=False)], T0)
+    assert discovery(state, "new.opengw.net") is not None
+
+    restored = gate_history.restore(
+        {"history": json.loads(json.dumps(state))},
+        now=T0 + gate_history.DISCOVERY_TTL + 1,
+    )
+    assert restored["discovery"] == {}
+    assert restored["next"] == 1
 
 
 def test_country_change_assigns_a_new_number_without_reusing_the_old_one():
@@ -272,6 +322,20 @@ def test_restore_prunes_expired_legacy_records_without_resetting_counter():
                 "b" * 32: {"number": 2, "country": "JP", "last_ok": T0, "samples": [], "score": 0},
             },
         },
+        {
+            "version": 1,
+            "next": 1,
+            "records": {},
+            "discovery": {"a" * 32: {"attempts": 0, "last_failed": T0, "retry_after": T0}},
+        },
+        {
+            "version": 1,
+            "next": 2,
+            "records": {
+                "a" * 32: {"number": 1, "country": "JP", "last_ok": T0, "samples": [], "score": 0},
+            },
+            "discovery": {"a" * 32: {"attempts": 1, "last_failed": T0, "retry_after": T0 + 1}},
+        },
     ],
 )
 def test_invalid_history_fails_closed(broken):
@@ -288,6 +352,6 @@ def test_legacy_feed_requires_measured_exit_ip():
 
 def test_explicit_empty_history_is_valid_and_legacy_empty_feed_is_not():
     state = gate_history.restore({"history": gate_history.new_state()})
-    assert state == {"version": 1, "next": 1, "records": {}}
+    assert state == {"version": 1, "next": 1, "records": {}, "discovery": {}}
     with pytest.raises(ValueError):
         gate_history.restore({"generated_at": "2026-12-29 13:53:38 UTC", "countries": {}})

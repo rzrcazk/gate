@@ -13,6 +13,7 @@
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟，并支持失败自动重试，降低偶发超时误杀
 - **优选入口自动探活与多端口轮换**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效域名，住宅与低延迟节点自动分配多条入口互为备份
 - **固定节点编号与滚动稳定性评分**：每个节点按 `(host, port)` 保持数字编号，跨轮检测记录短时可用率、连续通过次数和出口 IP 变化，优先复测已验证节点
+- **失败退避与可观测性**：整轮失败后暂停 30 分钟，连续失败延长到 60 分钟；从未成功过的节点也有 4/12/24 小时探测冷却，输出聚合的失败与重试原因
 - 检测结果自动按国家/地区归类，住宅出口优先
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
 - 源站全部失败、检测整体失败或没有合格出口时**拒绝发布**，不会用空结果覆盖你上一份订阅
@@ -52,6 +53,8 @@ GitHub Actions (手动或 cron)
 工作流每 15 分钟做一次轻量检查，比较 Pages 上 `data.json` 的 `generated_at` 与当前时间。距上次成功发布的版本满约 2 小时才执行刷新；即使错过多个检查窗口，也只在到期后补跑一次，不会连续补跑。手动运行始终立即检测。
 
 每次刷新前，工作流会从 Pages 读取上一份 `data.json` 作为历史输入。历史随新产物一起发布，因此编号和评分不依赖额外的数据库。首次部署只有在 `data.json` 与 `nodes.txt` 都不存在时才用空历史初始化；其他拉取失败、JSON 损坏或历史字段异常都会在调用 Worker 前中止，避免静默重编号。
+
+检测或部署运行失败后会进入 30 分钟冷却，连续失败时延长到 60 分钟。调度任务通过 GitHub Actions 已完成运行记录判断冷却，手动运行可绕过冷却立即检测。
 
 注意事项：
 
@@ -117,6 +120,12 @@ GitHub Actions (手动或 cron)
   "stats": {
     "raw_nodes": 95, "sstp_nodes": 87, "checked": 87,
     "success": 31, "failed": 56, "worker_errors": 0,
+    "worker_requests": 113, "retry_requests": 26,
+    "retry_reasons": {"node_timeout": 20, "node_handshake_error": 6},
+    "failure_reasons": {
+      "eligibility": 8, "node_timeout": 18, "node_handshake_error": 12,
+      "node_connection_error": 10, "node_other": 8
+    },
     "timed_out": 0, "countries": 12,
     "residential_est": 18, "datacenter_est": 13, "unknown_est": 0
   },
@@ -144,9 +153,11 @@ GitHub Actions (手动或 cron)
 }
 ```
 
-工作流刷新时，`data.json` 顶层还会包含 `history`。其中 `next` 是只增不减的下一个编号，`records` 以节点身份的 SHA-256 摘要为键，保存固定编号、最近成功时间、出口 IP 摘要和最近 7 天的检测样本。历史不保存明文出口 IP；连续 30 天没有成功的记录会被清理，但编号不会复用。
+工作流刷新时，`data.json` 顶层还会包含 `history`。其中 `next` 是只增不减的下一个编号，`records` 以节点身份的 SHA-256 摘要为键，保存固定编号、最近成功时间、出口 IP 摘要和最近 7 天的检测样本。未成功过的节点把短期探测失败放在 `discovery` 中，冷却按 4、12、24 小时递增，7 天未再失败自动清理。历史不保存明文出口 IP；连续 30 天没有成功的记录会被清理，但编号不会复用。
 
 `stability_score` 综合最近 7 天的成功比例、连续稳定次数和出口 IP 变化扣分。它只反映 Worker 短时检测结果，用于决定复测、排序和保留节点的优先级。
+
+`stats.failure_reasons` 统计最终未成功节点的聚合原因，`stats.retry_reasons` 统计额外重试请求的原因，`stats.retry_requests` 是额外重试请求数。原因只保留稳定分类名，不写入失败节点的明文错误日志。
 
 ## 本地运行
 

@@ -9,6 +9,8 @@ DAY = 86400
 SAMPLE_WINDOW = 7 * DAY
 RECORD_TTL = 30 * DAY
 HISTORY_VERSION = 1
+DISCOVERY_COOLDOWNS = (4 * 3600, 12 * 3600, 24 * 3600)
+DISCOVERY_TTL = 7 * DAY
 _DIGEST_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -35,7 +37,7 @@ def identity(host, port):
 
 
 def new_state():
-    return {"version": HISTORY_VERSION, "next": 1, "records": {}}
+    return {"version": HISTORY_VERSION, "next": 1, "records": {}, "discovery": {}}
 
 
 def _is_int(value):
@@ -68,6 +70,9 @@ def _validate_state(state):
     records = state.get("records")
     if not isinstance(records, dict):
         raise ValueError("Invalid history records")
+    discovery = state.get("discovery", {})
+    if not isinstance(discovery, dict):
+        raise ValueError("Invalid discovery state")
 
     numbers = set()
     for key, record in records.items():
@@ -108,6 +113,23 @@ def _validate_state(state):
             or not 0 <= score <= 100
         ):
             raise ValueError("Invalid stability score")
+
+    for key, entry in discovery.items():
+        if not isinstance(key, str) or not _DIGEST_RE.fullmatch(key):
+            raise ValueError("Invalid discovery identity")
+        if key in records:
+            raise ValueError("Node cannot be both known and in discovery cooldown")
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid discovery record")
+        attempts = entry.get("attempts")
+        last_failed = entry.get("last_failed")
+        retry_after = entry.get("retry_after")
+        if not _is_int(attempts) or attempts < 1:
+            raise ValueError("Invalid discovery attempt count")
+        if not _is_int(last_failed) or last_failed < 0:
+            raise ValueError("Invalid discovery failure time")
+        if not _is_int(retry_after) or retry_after < last_failed:
+            raise ValueError("Invalid discovery retry time")
     return state
 
 
@@ -119,6 +141,10 @@ def _prune(state, now):
         samples = [sample for sample in record["samples"] if now - sample[0] <= SAMPLE_WINDOW]
         record["samples"] = samples
         record["score"] = _score(samples)
+    discovery = state.setdefault("discovery", {})
+    for key, entry in list(discovery.items()):
+        if now - entry["last_failed"] > DISCOVERY_TTL:
+            del discovery[key]
 
 
 def restore(feed, now=None):
@@ -126,6 +152,7 @@ def restore(feed, now=None):
         raise ValueError("Previous feed must be an object")
     if "history" in feed:
         state = _validate_state(feed["history"])
+        state.setdefault("discovery", {})
         if now is not None:
             _prune(state, now)
         return state
@@ -187,8 +214,15 @@ def _host_port(node):
     return getattr(node, "host", None), getattr(node, "port", None)
 
 
-def prioritize_known(nodes, state, limit):
+def prioritize_known(nodes, state, limit, now=None):
     """Put verified nodes first while keeping a discovery share when the batch is capped."""
+    if now is not None:
+        discovery = state.get("discovery", {})
+        nodes = [
+            node
+            for node in nodes
+            if not ((entry := discovery.get(identity(*_host_port(node)))) and now < entry["retry_after"])
+        ]
     if limit <= 0 or len(nodes) <= limit:
         return nodes
     records = state["records"]
@@ -243,6 +277,7 @@ def observe(state, results, now, legacy=False):
         raise ValueError("Invalid observation time")
     _prune(state, now)
     records = state["records"]
+    discovery = state.setdefault("discovery", {})
     ordered = results if legacy else sorted(results, key=lambda node: (str(node.get("host") or ""), int(node["port"])))
 
     for node in ordered:
@@ -251,15 +286,26 @@ def observe(state, results, now, legacy=False):
         key = identity(node.get("host"), node.get("port"))
         record = records.get(key)
         if not node.get("success"):
-            if not record or node.get("worker_error") or node.get("rate_limited") or node.get("attempts") == 0:
+            if node.get("worker_error") or node.get("rate_limited") or node.get("attempts") == 0:
                 continue
-            samples = record["samples"]
-            samples.append([now, 0])
-            record["score"] = _score(samples)
+            if record is not None:
+                samples = record["samples"]
+                samples.append([now, 0])
+                record["score"] = _score(samples)
+            else:
+                previous = discovery.get(key)
+                attempts = (previous["attempts"] if previous else 0) + 1
+                delay = DISCOVERY_COOLDOWNS[min(attempts - 1, len(DISCOVERY_COOLDOWNS) - 1)]
+                discovery[key] = {
+                    "attempts": attempts,
+                    "last_failed": now,
+                    "retry_after": now + delay,
+                }
             continue
 
         country = _country_code(node)
         if record is None or record["country"] != country:
+            discovery.pop(key, None)
             record = records[key] = {
                 "number": state["next"],
                 "country": country,

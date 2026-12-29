@@ -334,6 +334,7 @@ def test_check_one_retries_and_recovers(monkeypatch):
     res = vpngate.check_one(node, None, "https://w.example/check?sstp=vpn:vpn@", 5.0, retries=1, retry_delay=0.0)
     assert res["success"] is True
     assert calls["count"] == 2
+    assert res["retry_reasons"] == ["node_timeout"]
 
 
 def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
@@ -459,3 +460,95 @@ def test_write_outputs_refuses_empty_subscription_without_overwriting(tmp_path):
     assert (public_dir / "data.json").read_text(encoding="utf-8") == '{"published":true}'
     assert (public_dir / "index.html").read_text(encoding="utf-8") == "published dashboard"
     assert (public_dir / "nodes.txt").read_text(encoding="utf-8") == "last-good-subscription\n"
+
+
+@pytest.mark.parametrize(
+    "result,expected",
+    [
+        ({"attempts": 2, "error": "sstp handshake timeout"}, "node_timeout"),
+        ({"attempts": 1, "error": "TLS handshake failed"}, "node_handshake_error"),
+        ({"attempts": 1, "error": "connection reset by peer"}, "node_connection_error"),
+        ({"attempts": 1, "error": "authentication failed"}, "node_auth_error"),
+        ({"attempts": 1, "error": "something odd"}, "node_other"),
+        ({"attempts": 1, "error": "HTTP 502", "worker_error": True}, "worker_http_5xx"),
+        ({"attempts": 1, "error": "HTTP 401", "worker_error": True}, "worker_auth_error"),
+        ({"attempts": 2, "error": "ReadTimeout: timed out", "worker_error": True}, "worker_timeout"),
+        ({"attempts": 1, "error": "ConnectionError: reset", "worker_error": True}, "worker_network_error"),
+        ({"attempts": 1, "rate_limited": True, "worker_error": True}, "worker_rate_limited"),
+        ({"attempts": 0, "rate_limited": True, "worker_error": True}, "rate_limited_skipped"),
+        ({"attempts": 0, "error": "整体检测超时，未完成"}, "overall_timeout"),
+        ({"attempts": 1, "failure_reason": "eligibility"}, "eligibility"),
+    ],
+)
+def test_failure_reason_category(result, expected):
+    assert vpngate.failure_reason_category(result) == expected
+
+
+def test_build_outputs_reports_aggregated_failure_reasons_and_retries():
+    results = [
+        {
+            "host": "ok.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "Japan",
+            "country_code": "JP",
+            "residential": "residential",
+            "latency_ms": 80,
+            "attempts": 2,
+            "retry_reasons": ["node_timeout"],
+        },
+        {
+            "host": "timeout.opengw.net",
+            "port": 443,
+            "success": False,
+            "error": "sstp handshake timeout",
+            "attempts": 2,
+            "retry_reasons": ["node_timeout"],
+        },
+        {
+            "host": "worker-500.opengw.net",
+            "port": 443,
+            "success": False,
+            "error": "HTTP 503",
+            "worker_error": True,
+            "attempts": 1,
+        },
+        {
+            "host": "worker-timeout.opengw.net",
+            "port": 443,
+            "success": False,
+            "error": "ReadTimeout: timed out",
+            "worker_error": True,
+            "attempts": 2,
+            "retry_reasons": ["worker_timeout"],
+        },
+        {
+            "host": "filtered.opengw.net",
+            "port": 443,
+            "success": False,
+            "failure_reason": "eligibility",
+            "attempts": 1,
+        },
+    ]
+    data = vpngate.build_outputs(
+        results=results,
+        raw_count=8,
+        sstp_count=8,
+        source="test",
+        worker_host="worker.example",
+        duration_s=1.0,
+        timed_out=0,
+        worker_requests=8,
+    )
+    stats = data["stats"]
+    assert stats["failed"] == 4
+    assert stats["retry_requests"] == 3
+    assert stats["retry_reasons"] == {"node_timeout": 2, "worker_timeout": 1}
+    assert stats["worker_requests"] == 8
+    assert stats["failure_reasons"] == {
+        "eligibility": 1,
+        "node_timeout": 1,
+        "worker_http_5xx": 1,
+        "worker_timeout": 1,
+    }
+    assert sum(stats["failure_reasons"].values()) == stats["failed"]

@@ -32,54 +32,21 @@ jobs:
     name: Check refresh schedule
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: read
+      contents: read
     outputs:
       refresh: ${{ steps.window.outputs.refresh }}
     steps:
-      - name: Check for an unpublished refresh
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check refresh window and failure cooldown
         id: window
         env:
           FEED_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data.json
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            echo "refresh=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          python3 - <<'PYTHON'
-          import json
-          import os
-          from datetime import datetime, timedelta, timezone
-          from urllib.error import HTTPError, URLError
-          from urllib.request import Request, urlopen
-
-          now = datetime.now(timezone.utc)
-          feed_url = os.environ["FEED_URL"]
-          run_id = os.environ.get("GITHUB_RUN_ID", "local")
-          attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-          request = Request(
-              f"{feed_url}?gate={run_id}-{attempt}",
-              headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
-          )
-          try:
-              with urlopen(request, timeout=15) as response:
-                  feed = json.load(response)
-              stamp = feed["generated_at"]
-              published = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
-              refresh = now - published >= timedelta(hours=2)
-              print(f"Published: {published}, age: {now - published}, refresh: {refresh}")
-          except HTTPError as exc:
-              # The first deployment has no published feed yet. The check job still
-              # fails closed for every non-404 response and for invalid JSON.
-              refresh = True
-              print(f"::warning::Published feed returned HTTP {exc.code}, refreshing")
-          except (URLError, OSError, ValueError, KeyError, TypeError) as exc:
-              print(f"::warning::Cannot verify feed freshness ({type(exc).__name__}), refreshing")
-              refresh = True
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"refresh={str(refresh).lower()}", file=output)
-          PYTHON
+          GH_TOKEN: ${{ github.token }}
+        run: python3 gate_schedule.py
 
   check:
     needs: schedule

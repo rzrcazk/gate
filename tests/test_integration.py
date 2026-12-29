@@ -131,6 +131,9 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
     assert data["countries"]["JP"]["count"] == 1
     assert data["countries"]["JP"]["nodes"][0]["residential"] == "residential"
     assert data["worker_host"].startswith("127.0.0.1")
+    assert data["stats"]["retry_requests"] == 0
+    assert data["stats"]["failure_reasons"] == {}
+    assert data["stats"]["retry_reasons"] == {}
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert nodes_text.strip() == (
@@ -449,6 +452,78 @@ def test_main_records_network_success_before_residential_filter(monkeypatch, tmp
             [sample[1] for sample in item["samples"]] == [1]
             for item in data["history"]["records"].values()
         )
+        assert data["stats"]["failure_reasons"] == {"eligibility": 1}
+        assert data["stats"]["retry_requests"] == 0
+        assert data["stats"]["retry_reasons"] == {}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_main_persists_and_applies_discovery_cooldown(monkeypatch, tmp_path):
+    tcp_1 = b64("proto tcp\nremote 203.0.113.9 443\n")
+    tcp_2 = b64("proto tcp\nremote 203.0.113.12 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"public-vpn-1,203.0.113.9,1000,12,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_1}",
+            f"public-vpn-2,203.0.113.12,900,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_2}",
+            "*",
+        ]
+    )
+    counts = {"1": 0, "2": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server 接口
+            path = urlsplit(self.path).path
+            if path == "/api":
+                body = csv_body.encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+            elif path == "/check":
+                target = "1" if "public-vpn-1" in self.path else "2"
+                counts[target] += 1
+                payload = CHECK_OK if target == "1" else CHECK_FAIL
+                body = json.dumps(payload).encode("utf-8")
+                ctype = "application/json"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # noqa: A003 - 静默
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        public_dir = tmp_path / "public"
+        previous = tmp_path / "bootstrap.json"
+        previous.write_text(
+            json.dumps({"history": {"version": 1, "next": 1, "records": {}}}),
+            encoding="utf-8",
+        )
+        prepare_env(monkeypatch, base, public_dir, PREVIOUS_FEED=str(previous))
+
+        vpngate.main()
+        first = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+        failed_key = vpngate.gate_history.identity("public-vpn-2.opengw.net", 443)
+        assert counts == {"1": 1, "2": 1}
+        assert first["history"]["discovery"][failed_key]["attempts"] == 1
+        assert first["history"]["next"] == 2
+
+        previous.write_text(json.dumps(first), encoding="utf-8")
+        vpngate.main()
+        second = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+        assert counts == {"1": 2, "2": 1}
+        assert second["stats"]["checked"] == 1
+        assert second["history"]["discovery"][failed_key]["attempts"] == 1
     finally:
         httpd.shutdown()
         httpd.server_close()
