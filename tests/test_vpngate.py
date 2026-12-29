@@ -442,3 +442,20 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+def test_write_outputs_refuses_empty_subscription_without_overwriting(tmp_path):
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    (public_dir / "data.json").write_text('{"published":true}', encoding="utf-8")
+    (public_dir / "index.html").write_text("published dashboard", encoding="utf-8")
+    (public_dir / "nodes.txt").write_text("last-good-subscription\n", encoding="utf-8")
+    cfg = make_config(public_dir=str(public_dir))
+    data = {"countries": {}, "stats": {}}
+
+    with pytest.raises(ConfigError):
+        vpngate.write_outputs(data, cfg, ["edge.example.com:443"])
+
+    assert (public_dir / "data.json").read_text(encoding="utf-8") == '{"published":true}'
+    assert (public_dir / "index.html").read_text(encoding="utf-8") == "published dashboard"
+    assert (public_dir / "nodes.txt").read_text(encoding="utf-8") == "last-good-subscription\n"

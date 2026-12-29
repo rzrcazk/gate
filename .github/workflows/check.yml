@@ -2,7 +2,7 @@ name: VPN Gate Node Check
 
 on:
   schedule:
-    - cron: '41 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -51,23 +51,30 @@ jobs:
           import json
           import os
           from datetime import datetime, timedelta, timezone
-          from urllib.request import urlopen
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
 
           now = datetime.now(timezone.utc)
-          anchor = datetime(2026, 12, 16, 0, 41, tzinfo=timezone.utc)
-          cycle = timedelta(hours=9)
-          start = now - (now - anchor) % cycle
-          offset = max(hours for hours in (0, 2, 5) if timedelta(hours=hours) <= now - start)
-          due = start + timedelta(hours=offset)
-
-          # A successful schedule check alone does not mean Pages was updated.
+          feed_url = os.environ["FEED_URL"]
+          run_id = os.environ.get("GITHUB_RUN_ID", "local")
+          attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          request = Request(
+              f"{feed_url}?gate={run_id}-{attempt}",
+              headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+          )
           try:
-              with urlopen(f"{os.environ['FEED_URL']}?run={os.environ['GITHUB_RUN_ID']}", timeout=15) as response:
-                  stamp = json.load(response)["generated_at"]
+              with urlopen(request, timeout=15) as response:
+                  feed = json.load(response)
+              stamp = feed["generated_at"]
               published = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
-              refresh = not (due <= published <= now)
-              print(f"Published: {published}, latest scheduled refresh: {due}, refresh: {refresh}")
-          except (OSError, ValueError, KeyError, TypeError) as exc:
+              refresh = now - published >= timedelta(hours=2)
+              print(f"Published: {published}, age: {now - published}, refresh: {refresh}")
+          except HTTPError as exc:
+              # The first deployment has no published feed yet. The check job still
+              # fails closed for every non-404 response and for invalid JSON.
+              refresh = True
+              print(f"::warning::Published feed returned HTTP {exc.code}, refreshing")
+          except (URLError, OSError, ValueError, KeyError, TypeError) as exc:
               print(f"::warning::Cannot verify feed freshness ({type(exc).__name__}), refreshing")
               refresh = True
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -107,10 +114,90 @@ jobs:
           fi
           echo "检测域名已配置：${DOMAIN}"
 
+      - name: Fetch last published feed
+        env:
+          FEED_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data.json
+          PREVIOUS_FEED: previous-data.json
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import sys
+          import time
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          feed_url = os.environ["FEED_URL"]
+          target = Path(os.environ["PREVIOUS_FEED"])
+          run_id = os.environ.get("GITHUB_RUN_ID", "local")
+          attempt_id = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+
+          def fetch(url):
+              separator = "&" if "?" in url else "?"
+              cache_bust = f"{run_id}-{attempt_id}-{time.time_ns()}"
+              request = Request(
+                  f"{url}{separator}gate={cache_bust}",
+                  headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+              )
+              try:
+                  with urlopen(request, timeout=20) as response:
+                      return response.status, response.read()
+              except HTTPError as exc:
+                  return exc.code, exc.read()
+              except (URLError, OSError):
+                  return None, b""
+
+          status = None
+          body = b""
+          for attempt in range(1, 4):
+              status, body = fetch(feed_url)
+              if status == 200:
+                  break
+              if status == 404:
+                  nodes_url = feed_url.rsplit("/", 1)[0] + "/nodes.txt"
+                  nodes_status, _ = fetch(nodes_url)
+                  if nodes_status == 404:
+                      bootstrap = {
+                          "schema_version": 1,
+                          "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                          "countries": {},
+                          "history": {"version": 1, "next": 1, "records": {}},
+                      }
+                      target.write_text(json.dumps(bootstrap, ensure_ascii=False), encoding="utf-8")
+                      print("No published feed yet; initialized a fresh history state.")
+                      sys.exit(0)
+                  sys.exit(
+                      f"::error::data.json returned HTTP 404 while nodes.txt returned {nodes_status}; "
+                      "refusing to discard an existing subscription history."
+                  )
+              if status in (429, 500, 502, 503, 504) and attempt < 3:
+                  time.sleep(attempt * 2)
+                  continue
+              break
+
+          if status != 200:
+              sys.exit(
+                  f"::error::Cannot fetch the published feed (HTTP/network status: {status}); "
+                  "refusing to run without previous history."
+              )
+          try:
+              feed = json.loads(body.decode("utf-8"))
+          except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+              sys.exit(f"::error::Published feed is not valid JSON: {type(exc).__name__}")
+          if not isinstance(feed, dict):
+              sys.exit("::error::Published feed is not a JSON object.")
+          target.write_text(json.dumps(feed, ensure_ascii=False), encoding="utf-8")
+          print(f"Fetched published feed ({len(body)} bytes) for history continuity.")
+          PYTHON
+
       - name: Run pipeline
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
           CHECK_TOKEN: ${{ secrets.CHECK_TOKEN }}
+          PREVIOUS_FEED: previous-data.json
           CLEAN_RESIDENTIAL_ONLY: '1'
           EXIT_COUNTRY_ALLOWLIST: 'JP,SG,US'
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}

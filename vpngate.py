@@ -36,6 +36,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import gate_history
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -1183,6 +1185,7 @@ def build_outputs(
         group["nodes"].sort(
             key=lambda n: (
                 n.get("residential") != "residential",
+                -n.get("stability_score", 0),
                 n.get("latency_ms") is None,
                 n.get("latency_ms") or 0,
                 n.get("ping") is None,
@@ -1235,7 +1238,12 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         nodes = sorted(
             group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+            key=lambda n: (
+                n.get("residential") != "residential",
+                -n.get("stability_score", 0),
+                n.get("latency_ms") is None,
+                n.get("latency_ms") or 0,
+            ),
         )
         residential = [n for n in nodes if n.get("residential") == "residential"]
         others = [n for n in nodes if n.get("residential") != "residential"]
@@ -1258,6 +1266,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             seen_links.add(link)
             kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
             counters[kind_key] += 1
+            number = node.get("stable_id", counters[kind_key])
             kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
 
             latency = node.get("latency_ms")
@@ -1288,7 +1297,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
 
             for line_idx, entry in enumerate(picked_entries, start=1):
                 suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
-                remark = sanitize_remark(f"{name}-{kind}-{counters[kind_key]:02d}{suffix}")
+                remark = sanitize_remark(f"{name}-{kind}-{number:02d}{suffix}")
                 lines.append(f"{entry}#{remark}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -1311,9 +1320,10 @@ def write_outputs(
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
-    data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
-
-    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
+    if not nodes_count:
+        raise ConfigError("订阅为空，拒绝覆盖已有产物")
+    data["stats"]["exported_nodes"] = nodes_count
 
     if os.path.exists(cfg.template_html):
         with open(cfg.template_html, "r", encoding="utf-8") as handle:
@@ -1326,6 +1336,8 @@ def write_outputs(
             ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
             ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
         )
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    atomic_write_text(data_path, payload)
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
     return data_path, html_path, nodes_path, nodes_text
@@ -1380,6 +1392,15 @@ def main() -> None:
     except ConfigError as exc:
         die("配置", str(exc))
 
+    history = None
+    if previous := os.getenv("PREVIOUS_FEED"):
+        try:
+            with open(previous, encoding="utf-8") as handle:
+                previous_feed = json.load(handle)
+            history = gate_history.restore(previous_feed, now=int(time.time()))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            die("历史", f"无法读取上次发布数据，拒绝重新编号：{type(exc).__name__}: {exc}")
+
     # 外部抓取用带重试会话；Worker 检测关闭底层自动重试，严格控制免费额度消耗
     api_session = make_session(pool_size=8, retries=2)
     worker_session = make_session(pool_size=cfg.concurrency, retries=0)
@@ -1404,6 +1425,8 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    if history is not None:
+        unique_nodes = gate_history.prioritize_known(unique_nodes, history, cfg.max_check_nodes)
     total_unique = len(unique_nodes)
     if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
@@ -1447,6 +1470,9 @@ def main() -> None:
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
 
+    if history is not None:
+        gate_history.observe(history, results, int(time.time()))
+
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
 
@@ -1469,6 +1495,9 @@ def main() -> None:
         eligible_count = sum(node["success"] for node in success)
         log("RESULT", f"连通 {len(success)} 个出口，其中 {eligible_count} 个符合发布条件")
 
+    if not any(node.get("success") for node in results):
+        die("RESULT", "没有符合条件的可发布出口，本次不发布（保留上一次产物）")
+
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
         results=results,
@@ -1483,6 +1512,8 @@ def main() -> None:
         worker_requests=worker_requests,
     )
 
+    if history is not None:
+        data["history"] = history
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")

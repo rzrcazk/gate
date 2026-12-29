@@ -2,7 +2,7 @@
 
 自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，并用 Cloudflare Worker 实测出口 IP，最后把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
 
-> 此分支的工作流只发布日本、新加坡、美国的家宽出口，国家按实测出口 IP 判定。IPLocate 需将 ASN 和网段所属公司均归类为 ISP，并明确返回托管、代理、VPN、Tor、iCloud 中继、保留地址和滥用标记均为否。检测成功但无出口符合条件时，发布空清单。
+> 此分支的工作流只发布日本、新加坡、美国的家宽出口，国家按实测出口 IP 判定。IPLocate 需将 ASN 和网段所属公司均归类为 ISP，并明确返回托管、代理、VPN、Tor、iCloud 中继、保留地址和滥用标记均为否。没有出口符合条件时拒绝发布，保留上一份订阅。
 
 ---
 
@@ -12,9 +12,10 @@
 - **多源合并抓取**：同时拉取 VPN Gate 官方 API 与多个活跃 GitHub 镜像并合并去重，扩大候选节点池；单源失效自动跳过/回退
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟，并支持失败自动重试，降低偶发超时误杀
 - **优选入口自动探活与多端口轮换**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效域名，住宅与低延迟节点自动分配多条入口互为备份
+- **固定节点编号与滚动稳定性评分**：每个节点按 `(host, port)` 保持数字编号，跨轮检测记录短时可用率、连续通过次数和出口 IP 变化，优先复测已验证节点
 - 检测结果自动按国家/地区归类，住宅出口优先
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
-- 源站全部失败或检测整体失败时**拒绝发布**，不会用空结果覆盖你上一份订阅
+- 源站全部失败、检测整体失败或没有合格出口时**拒绝发布**，不会用空结果覆盖你上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
 
 ## 架构
@@ -24,10 +25,10 @@ GitHub Actions (手动或 cron)
         │
         ├─ 并发/多源合并抓取 VPN Gate API + 活跃 GitHub 镜像
         ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
-        ├─ (host, port) + (ip, port) 双重去重 + 按 Ping/Score 预排序
+        ├─ (host, port) + (ip, port) 双重去重 + 按历史评分与 Ping/Score 预排序
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port（支持失败重试）
         ├─ 合并静态多端口优选域名 + 优选 API 端点 → Cloudflare 探活 + 443/8443 交替
-        └─ 生成 public/{data.json,index.html,nodes.txt}（住宅/低延迟分配多条备份入口）
+        └─ 更新滚动历史并生成 public/{data.json,index.html,nodes.txt}（保留固定编号）
                     │
                     └─ GitHub Pages（独立 deploy Job）→ nodes.txt 作为 edgetunnel 的「自定义优选 IP」
 ```
@@ -48,9 +49,9 @@ GitHub Actions (手动或 cron)
 
 ## 自动更新
 
-当前分支按 2 小时、3 小时、4 小时的间隔循环刷新，每 9 小时检测 3 次。从北京时间 2026 年 12 月 16 日 08:41 开始，接下来的计划时间依次为 10:41、13:41、17:41、19:41 和 22:41。
+工作流每 15 分钟做一次轻量检查，比较 Pages 上 `data.json` 的 `generated_at` 与当前时间。距上次成功发布的版本满约 2 小时才执行刷新；即使错过多个检查窗口，也只在到期后补跑一次，不会连续补跑。手动运行始终立即检测。
 
-工作流计划每小时第 41 分钟检查一次。实际启动时，比较 Pages 上 `data.json` 的生成时间和最近一次计划刷新时间。如果尚未发布，即使错过多个时段也只补跑一次。已发布则跳过，读取失败时直接检测。手动运行始终立即检测。
+每次刷新前，工作流会从 Pages 读取上一份 `data.json` 作为历史输入。历史随新产物一起发布，因此编号和评分不依赖额外的数据库。首次部署只有在 `data.json` 与 `nodes.txt` 都不存在时才用空历史初始化；其他拉取失败、JSON 损坏或历史字段异常都会在调用 Worker 前中止，避免静默重编号。
 
 注意事项：
 
@@ -71,7 +72,7 @@ GitHub Actions (手动或 cron)
 | `CHECK_TIMEOUT` | `30` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
+| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部。达到上限时约一半名额优先复测历史高分节点，其余用于发现新节点 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限 |
@@ -99,6 +100,7 @@ GitHub Actions (手动或 cron)
 
 - 备注中的 `#`、`$` 会被剔除，避免破坏行格式
 - 每个国家/地区有数量上限（见上表），避免订阅过大
+- 备注末尾数字来自节点的固定编号。节点排序变化、同类节点增减都不改变已发布编号；同一节点的多条入口线共用同一编号
 - 住宅出口与低延迟节点默认轮换分配 2 个不同优选入口（例如 443 与 8443 交替，后缀 `-线1` / `-线2`）互为备份；如需单出口只保留 1 条，可设置 `EDGE_PER_NODE=1`
 
 ### `data.json`（schema_version = 1）
@@ -131,6 +133,8 @@ GitHub Actions (手动或 cron)
           "status": "success", "success": true,
           "latency_ms": 120, "colo": "NRT",
           "residential": "residential",
+          "stable_id": 1, "stability_score": 63.33,
+          "checks_7d": 2, "passed_7d": 2, "ip_changes_7d": 0,
           "exit": {"ip": "198.51.100.7", "country": "Japan", "country_code": "JP",
                    "city": "Tokyo", "asn": 1234, "org": "NTT EAST", "is_datacenter": false}
         }
@@ -139,6 +143,10 @@ GitHub Actions (手动或 cron)
   }
 }
 ```
+
+工作流刷新时，`data.json` 顶层还会包含 `history`。其中 `next` 是只增不减的下一个编号，`records` 以节点身份的 SHA-256 摘要为键，保存固定编号、最近成功时间、出口 IP 摘要和最近 7 天的检测样本。历史不保存明文出口 IP；连续 30 天没有成功的记录会被清理，但编号不会复用。
+
+`stability_score` 综合最近 7 天的成功比例、连续稳定次数和出口 IP 变化扣分。它只反映 Worker 短时检测结果，用于决定复测、排序和保留节点的优先级。
 
 ## 本地运行
 
@@ -187,7 +195,7 @@ A：主要依据 Worker 返回的出口 ASN 与 `is_datacenter` 标记（来自�
 - VPN Gate 官方单接口通常只返回约 100 个节点的采样；合并多个 GitHub 镜像后可将候选池扩大到 200–300+ 个，但仍受上游社区志愿者节点上线/下线波动影响。
 - VPN Gate 没有 HTTPS 接口，只能走 `http://`，部分网络环境可能访问不了。
 - 「`proto tcp` 即 SSTP」是基于 VPN Gate 行为推断的近似：官方 API 没有 SSTP 字段，TCP 端口即 SSTP 监听端口。
-- 检测依赖第三方 Worker 与 IP 库，结果不代表节点长期稳定。
+- 检测依赖第三方 Worker 与 IP 库。稳定性评分来自约每 2 小时一次的短时检查，不代表长连接稳定性，也不保证节点或出口 IP 永久不变。
 
 ## 免责声明
 

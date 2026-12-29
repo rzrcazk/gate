@@ -112,7 +112,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
     for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "EDGE_PER_NODE",
-                "CLEAN_RESIDENTIAL_ONLY", "EXIT_COUNTRY_ALLOWLIST"):
+                "CLEAN_RESIDENTIAL_ONLY", "EXIT_COUNTRY_ALLOWLIST", "PREVIOUS_FEED"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -169,11 +169,20 @@ def test_main_filters_by_measured_exit_country(server, monkeypatch, tmp_path, me
         CLEAN_RESIDENTIAL_ONLY="1", EXIT_COUNTRY_ALLOWLIST="JP, SG, US",
     )
 
-    vpngate.main()
-
-    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
-    assert set(data["countries"]) == ({expected} if expected else set())
-    assert bool((public_dir / "nodes.txt").read_text(encoding="utf-8").strip()) == bool(expected)
+    if expected is None:
+        public_dir.mkdir(parents=True)
+        (public_dir / "data.json").write_text('{"published":true}', encoding="utf-8")
+        (public_dir / "nodes.txt").write_text("last-good-subscription\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as excinfo:
+            vpngate.main()
+        assert excinfo.value.code == 2
+        assert (public_dir / "data.json").read_text(encoding="utf-8") == '{"published":true}'
+        assert (public_dir / "nodes.txt").read_text(encoding="utf-8") == "last-good-subscription\n"
+    else:
+        vpngate.main()
+        data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+        assert set(data["countries"]) == {expected}
+        assert (public_dir / "nodes.txt").read_text(encoding="utf-8").strip()
 
 
 def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path):
@@ -272,3 +281,174 @@ def test_main_merges_multiple_mirrors_and_exports_multi_edge(server, monkeypatch
     assert "public-vpn-1.opengw.net:443" in lines[0]
     assert "public-vpn-3.opengw.net:443" in lines[2]
     assert "public-vpn-4.opengw.net:8443" in lines[4]
+
+
+def test_main_preserves_stable_ids_and_history(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir)
+
+    vpngate.main()
+    legacy_feed = public_dir / "data.json"
+    first = json.loads(legacy_feed.read_text(encoding="utf-8"))
+    assert "history" not in first
+
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps(first), encoding="utf-8")
+    monkeypatch.setenv("PREVIOUS_FEED", str(previous))
+    vpngate.main()
+
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["schema_version"] == 1
+    assert data["history"]["version"] == 1
+    assert data["history"]["next"] == 2
+    assert len(data["history"]["records"]) == 1
+    node = data["countries"]["JP"]["nodes"][0]
+    assert node["stable_id"] == 1
+    assert node["checks_7d"] == 2
+    assert node["passed_7d"] == 2
+    assert node["ip_changes_7d"] == 0
+    lines = (public_dir / "nodes.txt").read_text(encoding="utf-8").strip().splitlines()
+    assert lines[0].startswith("edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@")
+
+
+def test_main_invalid_previous_feed_fails_before_overwriting(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    (public_dir / "data.json").write_text('{"published":true}', encoding="utf-8")
+    previous = tmp_path / "previous.json"
+    previous.write_text('{"history": {"version": 1, "next": 1, "records": "broken"}}', encoding="utf-8")
+    prepare_env(monkeypatch, base, public_dir, PREVIOUS_FEED=str(previous))
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert (public_dir / "data.json").read_text(encoding="utf-8") == '{"published":true}'
+    assert not (public_dir / "nodes.txt").exists()
+
+
+def test_main_bootstraps_history_from_explicit_empty_state(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    public_dir = tmp_path / "public"
+    previous = tmp_path / "bootstrap.json"
+    previous.write_text(
+        json.dumps({"history": {"version": 1, "next": 1, "records": {}}}),
+        encoding="utf-8",
+    )
+    prepare_env(monkeypatch, base, public_dir, PREVIOUS_FEED=str(previous))
+
+    vpngate.main()
+
+    data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["history"]["next"] == 2
+    assert data["countries"]["JP"]["nodes"][0]["stable_id"] == 1
+
+
+def test_main_all_checks_fail_does_not_overwrite_published_files(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_FAIL)
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    (public_dir / "data.json").write_text('{"published":true}', encoding="utf-8")
+    (public_dir / "nodes.txt").write_text("last-good-subscription\n", encoding="utf-8")
+    prepare_env(monkeypatch, base, public_dir)
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert (public_dir / "data.json").read_text(encoding="utf-8") == '{"published":true}'
+    assert (public_dir / "nodes.txt").read_text(encoding="utf-8") == "last-good-subscription\n"
+
+
+def test_main_records_network_success_before_residential_filter(monkeypatch, tmp_path):
+    tcp_1 = b64("proto tcp\nremote 203.0.113.9 443\n")
+    tcp_2 = b64("proto tcp\nremote 203.0.113.11 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"public-vpn-1,203.0.113.9,1000,12,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_1}",
+            f"public-vpn-2,203.0.113.11,900,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_2}",
+            "*",
+        ]
+    )
+
+    def clean_exit(country, ip):
+        return {
+            **CHECK_OK["exit"],
+            "ip": ip,
+            "country_code": country,
+            "asn": {"type": "isp", "name": "NTT", "org": "NTT EAST"},
+            "company": {"type": "isp"},
+            "privacy": {
+                "is_hosting": False,
+                "is_proxy": False,
+                "is_vpn": False,
+                "is_tor": False,
+                "is_icloud_relay": False,
+                "is_bogon": False,
+                "is_abuser": False,
+            },
+        }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server 接口
+            path = urlsplit(self.path).path
+            if path == "/api":
+                body = csv_body.encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+            elif path == "/check":
+                payload = dict(CHECK_OK)
+                if "public-vpn-2" in self.path:
+                    payload["exit"] = clean_exit("KR", "198.51.100.20")
+                else:
+                    payload["exit"] = clean_exit("JP", "198.51.100.19")
+                body = json.dumps(payload).encode("utf-8")
+                ctype = "application/json"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # noqa: A003 - 静默
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        public_dir = tmp_path / "public"
+        previous = tmp_path / "bootstrap.json"
+        previous.write_text(
+            json.dumps({"history": {"version": 1, "next": 1, "records": {}}}),
+            encoding="utf-8",
+        )
+        prepare_env(
+            monkeypatch,
+            base,
+            public_dir,
+            PREVIOUS_FEED=str(previous),
+            CLEAN_RESIDENTIAL_ONLY="1",
+            EXIT_COUNTRY_ALLOWLIST="JP",
+        )
+
+        vpngate.main()
+
+        data = json.loads((public_dir / "data.json").read_text(encoding="utf-8"))
+        assert set(data["countries"]) == {"JP"}
+        assert data["history"]["next"] == 3
+        assert len(data["history"]["records"]) == 2
+        assert all(
+            [sample[1] for sample in item["samples"]] == [1]
+            for item in data["history"]["records"].values()
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
